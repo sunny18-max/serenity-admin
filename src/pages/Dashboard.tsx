@@ -1,272 +1,156 @@
-import { useState, useEffect } from 'react';
-import { collection, getDocs, query, orderBy } from 'firebase/firestore';
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useOutletContext } from 'react-router-dom';
+import { collection, getCountFromServer, getDocs, limit, orderBy, query } from 'firebase/firestore';
+import { Activity, Flame, Heart, MessageSquare, TrendingUp, Users } from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { db } from '../lib/firebase';
-import { 
-  Users, 
-  MessageSquare, 
-  Heart, 
-  Activity,
-  Calendar,
-  AlertCircle,
-  Search,
-  Filter
-} from 'lucide-react';
 import { formatDate } from '../lib/utils';
-import Sidebar from '../components/Sidebar';
-import UserManagement from './UserManagement';
-import CommunityModeration from './CommunityModeration';
-import Analytics from './Analytics';
+import type { AdminContext, AdminUser } from '../components/AdminLayout';
 
-interface Stats {
-  totalUsers: number;
-  totalDiscussions: number;
-  totalSupportGroups: number;
-  activeUsers: number;
+const toDate = (v: any): Date | null => {
+  if (!v) return null;
+  if (typeof v.toDate === 'function') return v.toDate();
+  const d = new Date(v);
+  return Number.isNaN(+d) ? null : d;
+};
+const first = (u: AdminUser) => (u.name || u.email || 'User').trim();
+const initials = (u: AdminUser) => first(u).split(/\s+/).map((p) => p[0]).slice(0, 2).join('').toUpperCase();
+const BANDS = [
+  { label: 'Thriving (75+)', min: 75, color: 'hsl(142 29% 46%)' },
+  { label: 'Steady (50-74)', min: 50, color: 'hsl(162 22% 50%)' },
+  { label: 'Needs support (25-49)', min: 25, color: 'hsl(31 72% 58%)' },
+  { label: 'At risk (under 25)', min: 0, color: 'hsl(0 75% 60%)' },
+];
+
+function Panel({ title, action, children }: { title: string; action?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <section className="min-w-0 rounded-xl border border-border bg-card p-5">
+      <div className="mb-4 flex items-center justify-between gap-3"><h2 className="font-display text-lg font-semibold">{title}</h2>{action}</div>
+      {children}
+    </section>
+  );
 }
 
-interface User {
-  id: string;
-  name: string;
-  email: string;
-  createdAt: any;
-  wellness_score: number;
-  streak: number;
-  emailVerified?: boolean;
+function Person({ u, right, sub }: { u: AdminUser; right: React.ReactNode; sub?: string }) {
+  return (
+    <li className="flex items-center gap-3 py-2.5">
+      <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary/15 text-xs font-semibold text-primary">{initials(u)}</span>
+      <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{first(u)}</p><p className="truncate text-xs text-muted-foreground">{sub ?? u.email}</p></div>
+      <div className="shrink-0 text-right text-sm font-semibold">{right}</div>
+    </li>
+  );
 }
 
 export default function Dashboard() {
-  const [activeTab, setActiveTab] = useState('dashboard');
-  const [stats, setStats] = useState<Stats>({
-    totalUsers: 0,
-    totalDiscussions: 0,
-    totalSupportGroups: 0,
-    activeUsers: 0,
-  });
-  const [allUsers, setAllUsers] = useState<User[]>([]);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [filteredUsers, setFilteredUsers] = useState<User[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { users, loading, error } = useOutletContext<AdminContext>();
+  const [counts, setCounts] = useState({ discussions: 0, groups: 0 });
+  const [recent, setRecent] = useState<{ id: string; title: string; author: string; createdAt: any }[]>([]);
 
   useEffect(() => {
-    loadDashboardData();
+    (async () => {
+      try {
+        const [d, g] = await Promise.all([getCountFromServer(collection(db, 'community_discussions')), getCountFromServer(collection(db, 'support_groups'))]);
+        setCounts({ discussions: d.data().count, groups: g.data().count });
+        const snap = await getDocs(query(collection(db, 'community_discussions'), orderBy('createdAt', 'desc'), limit(5)));
+        setRecent(snap.docs.map((x) => { const v: any = x.data(); return { id: x.id, title: v.title || v.content || 'Untitled discussion', author: v.authorName || v.author || v.userName || 'Member', createdAt: v.createdAt }; }));
+      } catch { /* the cards fall back to zero and the list stays empty */ }
+    })();
   }, []);
 
-  const loadDashboardData = async () => {
-    try {
-      // Load users
-      const usersSnapshot = await getDocs(collection(db, 'users'));
-      const users = usersSnapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as User[];
+  const m = useMemo(() => {
+    const scored = users.map((u) => ({ ...u, score: Number(u.wellness_score || 0), streak: Number(u.streak || 0) }));
+    const weeks = Array.from({ length: 8 }, (_, i) => {
+      const end = new Date(); end.setHours(23, 59, 59, 999); end.setDate(end.getDate() - (7 - i) * 7 + 7);
+      const start = new Date(end); start.setDate(start.getDate() - 7);
+      return { week: start.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }), start, end, signups: 0 };
+    });
+    scored.forEach((u) => { const d = toDate(u.createdAt); const w = d && weeks.find((x) => d > x.start && d <= x.end); if (w) w.signups += 1; });
+    const bands = BANDS.map((b, i) => ({ ...b, value: scored.filter((u) => u.score >= b.min && (i === 0 || u.score < BANDS[i - 1].min)).length }));
+    const active = scored.filter((u) => u.streak > 0);
+    const avg = scored.length ? Math.round(scored.reduce((s, u) => s + u.score, 0) / scored.length) : 0;
+    return {
+      weeks, bands, avg, active: active.length,
+      top: [...scored].sort((a, b) => b.score - a.score).slice(0, 5),
+      streaks: [...scored].sort((a, b) => b.streak - a.streak).filter((u) => u.streak > 0).slice(0, 5),
+      attention: scored.filter((u) => u.score < 40 || (u.score < 60 && u.streak === 0)).sort((a, b) => a.score - b.score).slice(0, 5),
+      newest: scored.slice(0, 5),
+    };
+  }, [users]);
 
-      // Load discussions
-      const discussionsSnapshot = await getDocs(collection(db, 'community_discussions'));
-      
-      // Load support groups
-      const groupsSnapshot = await getDocs(collection(db, 'support_groups'));
+  if (loading) return <div className="grid h-[60vh] place-items-center"><div className="h-10 w-10 animate-spin rounded-full border-4 border-primary border-t-transparent" role="status" aria-label="Loading" /></div>;
 
-      // Calculate stats
-      setStats({
-        totalUsers: users.length,
-        totalDiscussions: discussionsSnapshot.size,
-        totalSupportGroups: groupsSnapshot.size,
-        activeUsers: users.filter(u => u.streak > 0).length,
-      });
-
-      // Get all users sorted by creation date
-      const allUsersQuery = query(
-        collection(db, 'users'),
-        orderBy('createdAt', 'desc')
-      );
-      const allUsersSnapshot = await getDocs(allUsersQuery);
-      const allUsersData = allUsersSnapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as User[];
-      
-      setAllUsers(allUsersData);
-      setFilteredUsers(allUsersData);
-      setLoading(false);
-    } catch (error) {
-      console.error('Error loading dashboard data:', error);
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (searchQuery.trim() === '') {
-      setFilteredUsers(allUsers);
-    } else {
-      const filtered = allUsers.filter(user => 
-        user.name?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        user.email?.toLowerCase().includes(searchQuery.toLowerCase())
-      );
-      setFilteredUsers(filtered);
-    }
-  }, [searchQuery, allUsers]);
-
-  if (activeTab === 'users') {
-    return (
-      <div className="flex min-h-screen bg-background">
-        <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
-        <div className="flex-1">
-          <UserManagement users={allUsers} onRefresh={loadDashboardData} />
-        </div>
-      </div>
-    );
-  }
-
-  if (activeTab === 'community') {
-    return (
-      <div className="flex min-h-screen bg-background">
-        <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
-        <div className="flex-1">
-          <CommunityModeration />
-        </div>
-      </div>
-    );
-  }
-
-  if (activeTab === 'analytics') {
-    return (
-      <div className="flex min-h-screen bg-background">
-        <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
-        <div className="flex-1">
-          <Analytics />
-        </div>
-      </div>
-    );
-  }
-
-  if (loading) {
-    return (
-      <div className="flex min-h-screen bg-background">
-        <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
-        <div className="flex-1 flex items-center justify-center">
-          <div className="text-center">
-            <div className="w-16 h-16 border-4 border-purple-600 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
-            <p className="text-gray-600">Loading dashboard...</p>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const stats = [
+    { label: 'Registered users', value: users.length, icon: Users },
+    { label: 'Active now (streak)', value: m.active, icon: Flame },
+    { label: 'Average wellness score', value: `${m.avg}/100`, icon: TrendingUp },
+    { label: 'Discussions', value: counts.discussions, icon: MessageSquare },
+    { label: 'Support groups', value: counts.groups, icon: Heart },
+    { label: 'Engagement rate', value: users.length ? `${Math.round((m.active / users.length) * 100)}%` : '0%', icon: Activity },
+  ];
 
   return (
-    <div className="flex min-h-screen bg-background">
-      <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
+    <div className="mx-auto grid max-w-7xl gap-6 p-4 sm:p-6 lg:p-8">
+      <div>
+        <h1 className="font-display text-3xl font-semibold">Dashboard</h1>
+        <p className="mt-1 text-muted-foreground">How people are doing on Serenity, and who might need a nudge.</p>
+      </div>
+      {error && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
 
-      {/* Main Content */}
-      <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-auto">
-        {/* Stats */}
-        <div className="mb-8 grid grid-cols-2 divide-x divide-y divide-border overflow-hidden rounded-xl border border-border bg-card lg:grid-cols-4 lg:divide-y-0">
-          {[
-            { label: 'Registered users', value: stats.totalUsers, icon: Users },
-            { label: 'Active users', value: stats.activeUsers, icon: Activity },
-            { label: 'Discussions', value: stats.totalDiscussions, icon: MessageSquare },
-            { label: 'Support groups', value: stats.totalSupportGroups, icon: Heart },
-          ].map(({ label, value, icon: Icon }) => (
-            <div key={label} className="p-6">
-              <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                <Icon className="h-4 w-4 text-primary" aria-hidden="true" />
-                {label}
-              </div>
-              <p className="mt-3 font-display text-4xl font-semibold text-foreground">{Number(value || 0).toLocaleString()}</p>
-            </div>
-          ))}
-        </div>
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-5 md:grid-cols-3 xl:grid-cols-6">
+        {stats.map(({ label, value, icon: Icon }) => (
+          <div key={label} className="min-w-0 border-l-2 border-primary/50 pl-3">
+            <dt className="flex items-center gap-1.5 text-xs text-muted-foreground"><Icon className="h-3.5 w-3.5 text-primary" aria-hidden="true" /><span className="truncate">{label}</span></dt>
+            <dd className="mt-1 font-display text-3xl font-semibold">{typeof value === 'number' ? value.toLocaleString() : value}</dd>
+          </div>
+        ))}
+      </dl>
 
-        {/* All Users Table */}
-        <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-          <div className="px-4 sm:px-6 py-4 border-b border-gray-200">
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-4">
-              <h2 className="text-lg sm:text-xl font-bold text-gray-900 flex items-center gap-2">
-                <Users className="w-5 h-5 text-purple-600" />
-                <span className="truncate">All Users ({filteredUsers.length})</span>
-              </h2>
-              <div className="flex items-center gap-2 w-full sm:w-auto">
-                <div className="relative flex-1 sm:flex-initial">
-                  <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
-                  <input
-                    type="text"
-                    placeholder="Search users..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="w-full sm:w-64 pl-10 pr-4 py-2 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none"
-                  />
-                </div>
+      <div className="grid gap-6 lg:grid-cols-[1.5fr_1fr]">
+        <Panel title="New sign-ups, last 8 weeks">
+          <div className="h-64" role="img" aria-label="Bar chart of new sign-ups per week">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={m.weeks} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+                <CartesianGrid vertical={false} stroke="hsl(36 22% 86%)" />
+                <XAxis dataKey="week" tickLine={false} axisLine={false} fontSize={12} />
+                <YAxis allowDecimals={false} tickLine={false} axisLine={false} fontSize={12} />
+                <Tooltip cursor={{ fill: 'hsl(38 28% 91%)' }} contentStyle={{ borderRadius: 8, border: '1px solid hsl(36 22% 82%)' }} />
+                <Bar dataKey="signups" name="Sign-ups" fill="hsl(140 16% 38%)" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </Panel>
+        <Panel title="Wellness score spread">
+          {users.length === 0 ? <p className="text-sm text-muted-foreground">No users yet.</p> : (
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="h-40 w-40 shrink-0" role="img" aria-label="Donut chart of users by wellness band">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart><Pie data={m.bands} dataKey="value" nameKey="label" innerRadius={44} outerRadius={70} strokeWidth={2}>{m.bands.map((b) => <Cell key={b.label} fill={b.color} />)}</Pie><Tooltip /></PieChart>
+                </ResponsiveContainer>
               </div>
+              <ul className="grid gap-2 text-sm">{m.bands.map((b) => <li key={b.label} className="flex items-center gap-2"><i className="h-2.5 w-2.5 rounded-sm" style={{ background: b.color }} /><span>{b.label}</span><b className="ml-auto pl-3">{b.value}</b></li>)}</ul>
             </div>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full">
-              <thead className="bg-gray-50">
-                <tr>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                    User
-                  </th>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                    Email
-                  </th>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                    Wellness Score
-                  </th>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                    Streak
-                  </th>
-                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                    Joined
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="bg-white divide-y divide-gray-200">
-                {filteredUsers.length > 0 ? (
-                  filteredUsers.map((user) => (
-                    <tr key={user.id} className="hover:bg-gray-50 transition">
-                      <td className="px-6 py-4 whitespace-nowrap">
-                        <div className="flex items-center">
-                          <div className="w-10 h-10 rounded-full flex items-center justify-center text-white font-semibold bg-primary">
-                            {user.name?.charAt(0).toUpperCase() || 'U'}
-                          </div>
-                          <div className="ml-4">
-                            <div className="text-sm font-medium text-gray-900">{user.name || 'Unknown'}</div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap">
-                        <div className="text-sm text-gray-900">{user.email}</div>
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap">
-                        <div className="flex items-center">
-                          <div className="text-sm font-medium text-gray-900">{user.wellness_score || 0}</div>
-                          <div className="ml-2 text-xs text-gray-500">/ 100</div>
-                        </div>
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap">
-                        <span className="text-sm text-foreground">{user.streak || 0} {(user.streak || 0) === 1 ? "day" : "days"}</span>
-                      </td>
-                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                        <div className="flex items-center gap-1">
-                          <Calendar className="w-4 h-4" />
-                          {user.createdAt ? formatDate(user.createdAt) : 'N/A'}
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                ) : (
-                  <tr>
-                    <td colSpan={5} className="px-6 py-8 text-center text-gray-500">
-                      <AlertCircle className="w-12 h-12 mx-auto mb-2 text-gray-400" />
-                      <p>{searchQuery ? 'No users match your search' : 'No users found'}</p>
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </main>
+          )}
+        </Panel>
+      </div>
+
+      <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
+        <Panel title="Highest wellness scores"><ul className="divide-y divide-border">{m.top.length ? m.top.map((u) => <Person key={u.id} u={u} right={`${u.score}/100`} />) : <li className="text-sm text-muted-foreground">No scores yet.</li>}</ul></Panel>
+        <Panel title="Longest streaks"><ul className="divide-y divide-border">{m.streaks.length ? m.streaks.map((u) => <Person key={u.id} u={u} right={`${u.streak} day${u.streak === 1 ? '' : 's'}`} />) : <li className="text-sm text-muted-foreground">Nobody has a streak yet.</li>}</ul></Panel>
+        <Panel title="Might need a check-in" action={<Link to="/users" className="text-sm font-medium text-primary hover:underline">All users</Link>}>
+          <ul className="divide-y divide-border">{m.attention.length ? m.attention.map((u) => <Person key={u.id} u={u} right={<span className="text-destructive">{u.score}/100</span>} sub={u.streak ? `${u.streak}-day streak` : 'No active streak'} />) : <li className="text-sm text-muted-foreground">Everyone is doing fine.</li>}</ul>
+        </Panel>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Panel title="Newest members" action={<Link to="/users" className="text-sm font-medium text-primary hover:underline">Manage users</Link>}>
+          <ul className="divide-y divide-border">{m.newest.length ? m.newest.map((u) => <Person key={u.id} u={u} right={<span className="text-xs font-normal text-muted-foreground">{toDate(u.createdAt) ? formatDate(toDate(u.createdAt)!) : ''}</span>} />) : <li className="text-sm text-muted-foreground">No members yet.</li>}</ul>
+        </Panel>
+        <Panel title="Latest in the community" action={<Link to="/community" className="text-sm font-medium text-primary hover:underline">Moderate</Link>}>
+          <ul className="divide-y divide-border">
+            {recent.length ? recent.map((r) => <li key={r.id} className="py-2.5"><p className="line-clamp-1 text-sm font-medium">{r.title}</p><p className="text-xs text-muted-foreground">{r.author}{toDate(r.createdAt) ? ` · ${formatDate(toDate(r.createdAt)!)}` : ''}</p></li>) : <li className="text-sm text-muted-foreground">No discussions yet.</li>}
+          </ul>
+        </Panel>
+      </div>
     </div>
   );
 }
