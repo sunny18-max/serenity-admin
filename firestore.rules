@@ -1,0 +1,40 @@
+rules_version = '2';
+// Rules for the Serenity app and the Serenity admin panel (same Firebase project).
+// Admins are people whose account carries the custom claim admin=true (see scripts/grant-admin.mjs).
+// The admin panel's email allow-list only decides who sees the screens; these rules decide who can read the data.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
+    function isAdmin() { return signedIn() && request.auth.token.admin == true; }
+
+    // A person's profile: the owner and admins only (the app never needs to list other people's profiles)
+    match /users/{uid} {
+      allow read, write: if isOwner(uid) || isAdmin();
+
+      // everything a person writes (assessments, chats, journals, goals, mood logs...) stays private to them
+      // and is readable by admins for the analytics screens
+      match /{sub}/{doc=**} {
+        allow read: if isOwner(uid) || isAdmin();
+        allow write: if isOwner(uid);
+      }
+    }
+
+    // Community: anyone can read, signed-in people post as themselves, admins can moderate
+    match /community_discussions/{id} {
+      allow read: if true;
+      allow create: if signedIn() && request.resource.data.authorId == request.auth.uid;
+      allow update: if signedIn() && (resource.data.authorId == request.auth.uid
+        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'likedBy', 'comments', 'updatedAt']));
+      allow delete: if isAdmin() || (signedIn() && resource.data.authorId == request.auth.uid);
+
+      match /{sub}/{doc=**} {
+        allow read: if true;
+        allow create: if signedIn();
+        allow delete: if isAdmin() || (signedIn() && resource.data.authorId == request.auth.uid);
+      }
+    }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}
